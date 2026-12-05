@@ -12,7 +12,7 @@
     "base-tdt-vector-tile": {
       "type": "vector",
       "tiles": [
-        "http://127.0.0.1:8890/mvt/{z}/{x}/{y}"
+        "http://127.0.0.1:8890/mvt/{z}/{x}/{y}.pbf"
       ],
       "minzoom": 0,
       "maxzoom": 18

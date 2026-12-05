@@ -103,8 +103,41 @@ docker-compose up -d
 | **暗夜黑金** | `http://127.0.0.1:8890/style-dark.json` | `http://127.0.0.1:8890/arcgis/rest/services/dark/VectorTileServer` |
 | **科技深蓝** | `http://127.0.0.1:8890/style-tech-blue.json` | `http://127.0.0.1:8890/arcgis/rest/services/tech_blue/VectorTileServer` |
 
-* **标准 MVT 瓦片源**：`http://127.0.0.1:8890/mvt/{z}/{x}/{y}`
+* **标准 MVT 瓦片源**：`http://127.0.0.1:8890/mvt/{z}/{x}/{y}.pbf`
 * **TileJSON 元数据**：`http://127.0.0.1:8890/tilejson.json`
+
+> URL 模板统一带 `.pbf` 扩展名，便于客户端识别与 CDN 按扩展名缓存。
+> 服务端路由使用 `(?:\.pbf)?`，旧的无后缀模板 `/mvt/{z}/{x}/{y}` 仍然兼容，无需迁移存量客户端。
+> TileJSON、style.json、ArcGIS 服务元数据与演示页中的模板已同步。
+> `mvt_codec.mjs` 另含 18 级复杂轮廓修正（2026-12-05）：**原样保留源瓦片的环顺序与相对绕向**。
+> 天地图 CK 图层在 z18 的结构是 `[外环0 + 6 洞 + 外环7(绿地) + 1 洞]`，本身已符合 MVT 语义
+> （与首环同向 = 外环，反向 = 洞），官方客户端正是按此渲染。编码器只做无损搬运，不做重排或翻转；
+> 仅在首环为逆时针时整体翻转朝向。**勿再按面积排序环、或把内嵌正向外环翻成洞**——
+> 前者破坏「外环紧跟其洞」的邻接关系，后者会把整片绿地翻成镂空（与官方相反）。
+
+---
+
+## 🛡️ 过载保护与上游重试预算
+
+本服务会代取天地图上游瓦片，部署在公网时容易被脚本批量扫图。以下机制用于避免「少数调用方拖垮整站」：
+
+| 机制 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| 并发拉取数 | `MAX_CONCURRENT_FETCHES=16` | 同时向上游发起的瓦片请求数 |
+| 队列上限 | `MAX_QUEUE_LENGTH=64` | 队列满时**立即**返回 503 + `Retry-After`，不再排队 |
+| 排队等待预算 | `QUEUE_WAIT_BUDGET_MS=6000` | 出队时若已超预算则直接失败，不再打上游 |
+| 上游单次超时 | `TDT_FETCH_TIMEOUT_MS=5000` | 单次请求天地图的最长等待 |
+| 重试次数 | `TDT_MAX_RETRIES=4` | 与超时共同决定最坏耗时 |
+| 脚本 UA 拦截 | `BLOCK_SCRIPT_UA=1` | 拦截 node / axios / python-requests / curl / wget 等脚本 UA 与空 UA |
+
+**为什么这几个值要配套**：单瓦片最坏耗时 = `TDT_MAX_RETRIES × TDT_FETCH_TIMEOUT_MS + 退避 ≈ 21s`。
+若前面有 nginx 之类的反向代理（常见 `proxy_read_timeout 30s`），必须满足
+`排队等待 + 21s < 30s`，否则客户端只会看到没有正文的 504。默认 6s + 21s = 27s，留 3s 余量。
+
+**脚本 UA 拦截的边界**：只作用于会打上游的瓦片路由，样式定义（`/style*.json`）、
+`/api/status`、`/arcgis/.../VectorTileServer` 元数据一律放行；QGIS、ArcGIS Pro、
+MapLibre 等正常客户端不受影响。UA 可伪造，这不是安全边界，只是抬高脚本的接入成本——
+真正需要硬防护时，请在前置 nginx 上按 IP 限流（`limit_req`）。
 
 ---
 
@@ -116,7 +149,7 @@ docker-compose up -d
 
 ### 2. QGIS 快速载入
 - **方法一（推荐）**：直接双击或将 `client/qgis/tdt-vectors-all.qlr` 拖入 QGIS 图层列表，即可自动加载底图与注记全要素。
-- **方法二**：在 QGIS 浏览器面板右键「矢量瓦片」->「新建普通连接」，URL 填入 `http://127.0.0.1:8890/tilejson.json` 或 `http://127.0.0.1:8890/mvt/{z}/{x}/{y}`，样式 URL 填写对应主题的 `style*.json`。
+- **方法二**：在 QGIS 浏览器面板右键「矢量瓦片」->「新建普通连接」，URL 填入 `http://127.0.0.1:8890/tilejson.json` 或 `http://127.0.0.1:8890/mvt/{z}/{x}/{y}.pbf`，样式 URL 填写对应主题的 `style*.json`。
 
 ---
 
@@ -146,6 +179,17 @@ const map = new ol.Map({
 
 olms.apply(map, 'http://127.0.0.1:8890/style-google.json');
 ```
+
+---
+
+## 🔍 前端直连模式的边界与排错
+
+方案一（`tdt-direct://`）由浏览器直接访问 `tile*.tianditu.gov.cn`，不经过服务端代理，其可用性取决于浏览器所在网络：
+
+- **正常取消不再报错**：平移、缩放或切换样式时，MapLibre 会取消过期瓦片请求。协议层会识别已中止的 signal 并直接返回空瓦片，不再输出 `signal is aborted without reason` 警告。
+- **真实失败才兜底**：仅当网络/CORS 受阻、请求超时（12 秒）或官方返回 403/418 时，才转为本地代理兜底；同类故障 60 秒内只提示一次。
+- **静态托管限制**：GitHub Pages 等纯静态环境没有可用代理节点，兜底会失败。请在页面「节点设置」中配置可访问的代理服务地址。
+- **Token 域名绑定**：浏览器端 Key 需在天地图控制台绑定允许的域名，域名不匹配会返回 403/418；此时应改用方案二（服务端代理）。
 
 ---
 

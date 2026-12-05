@@ -643,7 +643,7 @@ export function buildUnifiedStyle(options = {}) {
 	// 方案二 (本地代理转码为标准 MVT) vs 方案一 (前端直连官方并由前端自愈转码)
 	const tilesUrl = mode === 'direct'
 		? [`tdt-direct://{z}/{x}/{y}?tk=${tk}`]
-		: [`${host}/mvt/{z}/{x}/{y}`];
+		: [`${host}/mvt/{z}/{x}/{y}.pbf`];
 
 	// 统一样式头部
 	// 注入 sea 海洋矢量图层（确保 Zoom 0 及各级大洋矢量切片在所有 GIS 客户端中完美渲染水体底色）

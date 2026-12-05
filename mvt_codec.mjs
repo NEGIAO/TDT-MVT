@@ -54,8 +54,36 @@ const TDT_CANDIDATE_HOSTS = [
 	'tile2.tianditu.gov.cn'
 ];
 
+// 单次上游请求超时。与重试次数共同决定"一个瓦片最坏要等多久"，
+// 必须显著小于反向代理的 read timeout（nginx 默认 60s、本项目文档推荐 30s）。
+// 5s × 4 次 + 指数退避 ≈ 21s，留 9s 余量给转码与网络。
+// 原先是 6s × 5 次 ≈ 32s，已超过 30s 的 read timeout：
+// 客户端只会看到 504，且上游实际还在继续消耗带宽。
+//
+// ⚠️ 本文件会被 build_browser_codec.mjs 整体打进 static/tdt_browser_codec.js，
+// 而浏览器里没有 process。任何 process.env 读取都必须先做存在性判断，
+// 否则浏览器加载该文件时直接抛 ReferenceError: process is not defined，
+// 表现为「方案一前端直连」整条链路失效（地图空白、控制台报错）。
+const ENV = (typeof process !== 'undefined' && process.env) ? process.env : {};
+
+// 环境变量取整数：非法值（如 "abc"）会让 parseInt 返回 NaN，
+// 进而使 setTimeout(NaN) 立即触发、重试循环一次都不执行——表现为
+// 「所有瓦片都取不到」，且没有任何报错，极难排查。这里统一回退默认值并告警。
+function envInt(name, def, min = 1) {
+	const raw = ENV[name];
+	const n = Number.parseInt(raw ?? '', 10);
+	if (!Number.isFinite(n) || n < min) {
+		if (raw !== undefined) console.warn(`[Env] ${name}="${raw}" 非法，已回退默认值 ${def}`);
+		return def;
+	}
+	return n;
+}
+
+const TDT_FETCH_TIMEOUT_MS = envInt('TDT_FETCH_TIMEOUT_MS', 5000);
+const TDT_MAX_RETRIES = envInt('TDT_MAX_RETRIES', 4);
+
 /* ================= 2. 瓦片拉取与解密基础工具 ================= */
-export async function fetchTiandituTile(x, y, z, tk = DEFAULT_DEMO_TK, retries = 5) {
+export async function fetchTiandituTile(x, y, z, tk = DEFAULT_DEMO_TK, retries = TDT_MAX_RETRIES) {
 	const pk = pkEncode(x, y, z);
 	let lastErr = null;
 	const baseIndex = (x + y) % TDT_CANDIDATE_HOSTS.length;
@@ -66,7 +94,7 @@ export async function fetchTiandituTile(x, y, z, tk = DEFAULT_DEMO_TK, retries =
 
 		try {
 			const controller = new AbortController();
-			const timeoutId = setTimeout(() => controller.abort(), 6000);
+			const timeoutId = setTimeout(() => controller.abort(), TDT_FETCH_TIMEOUT_MS);
 
 			const resp = await fetch(url, {
 				headers: {
@@ -109,7 +137,7 @@ export async function fetchTiandituTile(x, y, z, tk = DEFAULT_DEMO_TK, retries =
 		} catch (e) {
 			lastErr = e;
 			const isAbort = e.name === 'AbortError' || e.message?.includes('aborted');
-			const errMsg = isAbort ? `请求超时(6s) on ${host}` : (e.message || String(e));
+			const errMsg = isAbort ? `请求超时(${TDT_FETCH_TIMEOUT_MS / 1000}s) on ${host}` : (e.message || String(e));
 
 			if (attempt < retries - 1) {
 				const delay = Math.min(2500, Math.floor(250 * Math.pow(1.5, attempt) + Math.random() * 150));
@@ -826,57 +854,64 @@ export function encodeToStandardMVT(layers) {
 						cursorY = Math.round(pts[j][1]);
 					}
 				}
-			} else if (mvtType === 3) { // Polygon (包含单面与 MultiPolygon)
-				for (let pIdx = 0; pIdx < feat.paths.length; pIdx++) {
-					const path = feat.paths[pIdx];
-					const pts = path.points;
+			} else if (mvtType === 3) { // Polygon (单面 / MultiPolygon / 内嵌建筑群)
+				// 2026-12-05 修正（对齐官方）：**必须原样保留源的环顺序与相对绕向**。
+				// MVT 的多边形语义由绕向决定：与首环同向 = 外环（CW，正向），反向 = 洞（CCW，负向）；
+				// 一个外环 + 其后紧跟的若干洞构成一个多边形，遇到下一个外环即开始新多边形。
+				// 天地图 CK 在 z18 的实际结构就是 [外环0(整幅) + 6洞 + 外环7(绿地) + 1洞]，
+				// 本身已符合 MVT 语义，官方客户端正是按此渲染（绿地=外环填充，建筑=洞=镂空）。
+				//
+				// 曾两次走错，勿重蹈：
+				//   ① 按面积排序环 —— 破坏"外环紧跟其洞"的邻接关系，外环被排到洞后面；
+				//   ② 把包围盒落在最大环内的正向外环翻成洞 —— 会把整片绿地翻成镂空（与官方相反）。
+				const rings = [];
+				for (const path of feat.paths) {
+					const pts = path.points || [];
 					if (pts.length < 3) continue;
-					const isClosed = pts[0][0] === pts[pts.length - 1][0] && pts[0][1] === pts[pts.length - 1][1];
-					let ringPts = isClosed ? pts.slice(0, -1) : pts.slice();
-					if (ringPts.length < 3) continue;
-
-					// 计算环的带符号面积（屏幕像素系: X向右, Y向下）
+					const closed = pts[0][0] === pts[pts.length-1][0] && pts[0][1] === pts[pts.length-1][1];
+					const rp = closed ? pts.slice(0, -1) : pts.slice();
+					if (rp.length < 3) continue;
 					let sum = 0;
-					const n = ringPts.length;
-					for (let i = 0; i < n; i++) {
-						const p1 = ringPts[i];
-						const p2 = ringPts[(i + 1) % n];
-						sum += (p1[0] * p2[1] - p2[0] * p1[1]);
+					for (let i = 0; i < rp.length; i++) {
+						const p1 = rp[i], p2 = rp[(i + 1) % rp.length];
+						sum += p1[0] * p2[1] - p2[0] * p1[1];
 					}
-					const signedArea = sum / 2;
-
-					// 过滤掉面积小于 1.5 的零面积退化碎环（防止 MapLibre earcut 三角剖分崩溃导致整块多边形不渲染）
-					if (Math.abs(signedArea) < 1.5) continue;
-
-					// 外环必须顺时针 (signedArea > 0)，若为逆时针则反转
-					if (pIdx === 0 && signedArea < 0) {
-						ringPts.reverse();
-					}
-
+					const area = sum / 2;
+					// 过滤零面积退化碎环（防止 earcut 三角剖分崩溃导致整块多边形不渲染）
+					if (Math.abs(area) < 1.5) continue;
+					rings.push({ rp, area });
+				}
+				// 朝向归一：只整体翻转，不改变环之间的相对关系。
+				// 屏幕坐标系（Y 向下）中 CW = 正面积 = 外环；若源首环为 CCW，说明整体约定相反，全部翻转。
+				if (rings.length && rings[0].area < 0) {
+					for (const r of rings) { r.rp.reverse(); r.area = -r.area; }
+				}
+				for (const { rp } of rings) {
 					encodeVarintDirect((1 & 7) | (1 << 3), geomBuf); // MoveTo(1)
-					let dx = Math.round(ringPts[0][0]) - cursorX;
-					let dy = Math.round(ringPts[0][1]) - cursorY;
+					let dx = Math.round(rp[0][0]) - cursorX;
+					let dy = Math.round(rp[0][1]) - cursorY;
 					encodeVarintDirect(encodeZigzag(dx), geomBuf);
 					encodeVarintDirect(encodeZigzag(dy), geomBuf);
-					cursorX = Math.round(ringPts[0][0]);
-					cursorY = Math.round(ringPts[0][1]);
+					cursorX = Math.round(rp[0][0]);
+					cursorY = Math.round(rp[0][1]);
 
-					encodeVarintDirect((2 & 7) | ((ringPts.length - 1) << 3), geomBuf); // LineTo(n-1)
-					for (let j = 1; j < ringPts.length; j++) {
-						dx = Math.round(ringPts[j][0]) - cursorX;
-						dy = Math.round(ringPts[j][1]) - cursorY;
+					encodeVarintDirect((2 & 7) | ((rp.length - 1) << 3), geomBuf); // LineTo(n-1)
+					for (let j = 1; j < rp.length; j++) {
+						dx = Math.round(rp[j][0]) - cursorX;
+						dy = Math.round(rp[j][1]) - cursorY;
 						encodeVarintDirect(encodeZigzag(dx), geomBuf);
 						encodeVarintDirect(encodeZigzag(dy), geomBuf);
-						cursorX = Math.round(ringPts[j][0]);
-						cursorY = Math.round(ringPts[j][1]);
+						cursorX = Math.round(rp[j][0]);
+						cursorY = Math.round(rp[j][1]);
 					}
 					encodeVarintDirect((7 & 7) | (1 << 3), geomBuf); // ClosePath(1)
-					// MVT 2.1 规范 4.3.3.3: ClosePath 命令使游标返回闭合环起点，重置当前游标
-					cursorX = Math.round(ringPts[0][0]);
-					cursorY = Math.round(ringPts[0][1]);
+					// MVT 2.1 规范 4.3.3.3 原文："This command does not change the cursor position."
+					// —— ClosePath **不移动游标**，游标停在环的最后一个顶点。
+					// 此前把游标重置为环起点是错误理解：同一要素从第 2 个环起全部错位，且误差逐环累加
+					// （实测 9 环要素末环偏移达 (3445,619)），表现为洞被甩到瓦片外、绿地边缘错位。
+					// 切勿再加回 cursorX/cursorY 的重置。
 				}
 			}
-
 			if (geomBuf.length) {
 				featWriter.writeTag(4, 2);
 				featWriter.writeVarint(geomBuf.length);

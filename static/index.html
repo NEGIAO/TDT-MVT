@@ -1719,7 +1719,7 @@ const vtLayer = new VectorTileLayer({
   declutter: true,
   source: new VectorTileSource({
     format: new MVT(),
-    url: '<span class="dynamic-endpoint-mvt">http://127.0.0.1:8890/mvt/{z}/{x}/{y}</span>'
+    url: '<span class="dynamic-endpoint-mvt">http://127.0.0.1:8890/mvt/{z}/{x}/{y}.pbf</span>'
   }),
   style: function(feature) {
     const sl = feature.get('layer'); // 获取天地图源层标识: AA, BM, BV, CE...
@@ -1782,7 +1782,7 @@ const vtLayer = new VectorTileLayer({
         <div class="code-copy-row">
           <label>URL / 切片数据源 (填入 QGIS 下方的 URL 字段):</label>
           <div class="copy-input-group">
-            <input type="text" readonly value="http://127.0.0.1:8890/mvt/{z}/{x}/{y}" id="copyMvtUrl">
+            <input type="text" readonly value="http://127.0.0.1:8890/mvt/{z}/{x}/{y}.pbf" id="copyMvtUrl">
             <button class="copy-btn" onclick="copyFieldValue('copyMvtUrl', this)">复制</button>
           </div>
         </div>
@@ -2062,11 +2062,67 @@ const vtLayer = new VectorTileLayer({
     // 2. 注册天地图纯前端直连协议 (tdt-direct://)
     // 浏览器直接向天地图官方发起请求，纯前端自动将 {z}/{x}/{y} 换算为 pk 空间四叉树编码（彻底规避 400 错误）
     // 并在前端内存中解密转码为标准 MVT，直接支持 529 个图层样式完全自定义！
+    // 注意：MapLibre 在瓦片被平移/缩放/切样式取消后，可能传入一个已中止的 signal。
+    // 若直接把该 signal 交给 fetch，浏览器会立刻抛出 "signal is aborted without reason"，
+    // 这属于正常取消而非直连失败，必须在 fetch 前拦截，且兜底请求绝不能复用它。
+    const DIRECT_TIMEOUT_MS = 12000;
+    const emptyTile = () => ({ data: new Uint8Array(0).buffer });
+    const directIssueLog = new Map();
+
+    // 同类故障 60 秒内只提示一次，避免逐瓦片刷屏。
+    // 注意：被抑制时**不能**刷新 prev.at，否则窗口不断向后滑动，
+    // 只要故障持续就永远不会再打印第二条，排障时看起来"只报过一次"。
+    function reportDirectIssue(kind, detail) {
+      const key = `${kind}:${detail}`;
+      const now = Date.now();
+      const prev = directIssueLog.get(key);
+      if (prev && now - prev.at < 60000) { prev.count++; return; }
+      const times = prev ? `（过去 60 秒内共 ${prev.count + 1} 次）` : '';
+      directIssueLog.set(key, { at: now, count: 1 });
+      console.warn(`[Direct] ${kind} (${detail})${times}，本次已切换代理兜底。若持续出现，请检查浏览器到 tile*.tianditu.gov.cn 的网络连通性，或切换至方案二。`);
+    }
+
+    // 代理兜底必须使用独立 AbortController；复用已中止的 signal 会立即抛错
+    async function fetchProxyFallback(z, x, y, tk, outerSignal) {
+      const controller = new AbortController();
+      const onOuterAbort = () => controller.abort();
+      if (outerSignal) {
+        if (outerSignal.aborted) throw new DOMException('aborted', 'AbortError');
+        outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+      }
+      try {
+        const ep = getActiveEndpoint();
+        const resp = await fetch(`${ep}/mvt/${z}/${x}/${y}?tk=${encodeURIComponent(tk)}`, {
+          signal: controller.signal, mode: 'cors'
+        });
+        if (!resp.ok) throw new Error(`代理返回 HTTP ${resp.status}`);
+        return await resp.arrayBuffer();
+      } finally {
+        if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
+      }
+    }
+
+    async function directWithFallback(z, x, y, tk, outerSignal, reason, detail) {
+      reportDirectIssue(reason, detail);
+      try {
+        return { data: await fetchProxyFallback(z, x, y, tk, outerSignal) };
+      } catch (e) {
+        if ((outerSignal && outerSignal.aborted) || e.name === 'AbortError') return emptyTile();
+        console.error('[Direct] 代理兜底失败:', e.message || e);
+        return emptyTile();
+      }
+    }
+
     maplibregl.addProtocol('tdt-direct', async (requestParameters, abortController) => {
+      const outerSignal = abortController && abortController.signal;
+
+      // 请求已被 MapLibre 取消：直接返回空瓦片，不记录为故障、也不发起兜底请求
+      if (outerSignal && outerSignal.aborted) return emptyTile();
+
       try {
         const url = requestParameters.url;
         const match = url.match(/tdt-direct:\/\/(\d+)\/(\d+)\/(\d+)/);
-        if (!match) return { data: new Uint8Array(0).buffer };
+        if (!match) return emptyTile();
 
         const z = parseInt(match[1], 10);
         const x = parseInt(match[2], 10);
@@ -2074,49 +2130,56 @@ const vtLayer = new VectorTileLayer({
         const tkMatch = url.match(/[?&]tk=([^&]+)/);
         const tk = tkMatch ? decodeURIComponent(tkMatch[1]) : (currentToken || 'b88bfb160c81dab8d9d20aaa74846360');
 
-        if (isNaN(z) || isNaN(x) || isNaN(y)) {
-          return { data: new Uint8Array(0).buffer };
-        }
+        if (isNaN(z) || isNaN(x) || isNaN(y)) return emptyTile();
 
         // 1. 核心关键：在前端动态将 (x, y, z) 换算为天地图官方必需的 pk (Morton QuadKey 编码)
         const pk = window.TdtBrowserCodec.pkEncode(x, y, z);
         const host = ['tile0.tianditu.gov.cn', 'tile1.tianditu.gov.cn', 'tile2.tianditu.gov.cn'][(x + y) % 3];
         const officialUrl = `https://${host}/vts?t=vt&pk=${encodeURIComponent(pk)}&tk=${encodeURIComponent(tk)}&v=1.0`;
 
-        // 2. 浏览器直接向官方发起请求（支持跨域 CORS）
+        // 2. 官方请求使用独立 signal + 超时，并桥接外部取消。
+        // 这样"用户取消"与"真实网络/CORS 失败"可明确区分，且不会把已中止的 signal 传给 fetch。
+        const controller = new AbortController();
+        let timedOut = false;
+        const timer = setTimeout(() => { timedOut = true; controller.abort(); }, DIRECT_TIMEOUT_MS);
+        const onOuterAbort = () => controller.abort();
+        if (outerSignal) outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+
         let resp;
         try {
-          resp = await fetch(officialUrl, { signal: abortController.signal, mode: 'cors' });
+          resp = await fetch(officialUrl, {
+            signal: controller.signal, mode: 'cors', credentials: 'omit'
+          });
         } catch (err) {
-          console.warn(`[Direct] 官方直连 (${z}/${x}/${y}) 遇阻，尝试本地代理兜底:`, err.message);
-          const fallbackResp = await fetch(`${getActiveEndpoint()}/mvt/${z}/${x}/${y}?tk=${encodeURIComponent(tk)}`, { signal: abortController.signal });
-          const buf = await fallbackResp.arrayBuffer();
-          return { data: buf };
+          if (outerSignal && outerSignal.aborted) return emptyTile();
+          return await directWithFallback(z, x, y, tk, outerSignal,
+            timedOut ? '请求超时' : '网络/CORS 受阻', err.message || String(err));
+        } finally {
+          clearTimeout(timer);
+          if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
         }
 
-        if (resp.status === 404 || !resp.ok) {
-          return { data: new Uint8Array(0).buffer };
+        // 404 是真正的空瓦片；其它非 2xx（403 Token/域名白名单、418 WAF）交由代理兜底
+        if (resp.status === 404) return emptyTile();
+        if (!resp.ok) {
+          return await directWithFallback(z, x, y, tk, outerSignal, '官方拒绝', `HTTP ${resp.status}`);
         }
 
         const rawBytes = new Uint8Array(await resp.arrayBuffer());
-        if (!rawBytes || rawBytes.length === 0) {
-          return { data: new Uint8Array(0).buffer };
-        }
+        if (!rawBytes || rawBytes.length === 0) return emptyTile();
 
         // 3. 浏览器纯前端内存解密与非标 Protobuf 转码
         const browserBuf = window.TdtBrowserCodec.BrowserBuffer.from(rawBytes);
         const layers = window.TdtBrowserCodec.decodeTiandituTile(browserBuf);
-        if (!layers || !layers.length) {
-          return { data: new Uint8Array(0).buffer };
-        }
+        if (!layers || !layers.length) return emptyTile();
 
         // 4. 生成标准 MVT 2.1 ArrayBuffer 供给 MapLibre 渲染样式
         const standardMvt = window.TdtBrowserCodec.encodeToStandardMVT(layers);
         return { data: standardMvt.buffer };
       } catch (e) {
-        if (e.name === 'AbortError') return { data: new Uint8Array(0).buffer };
+        if ((outerSignal && outerSignal.aborted) || e.name === 'AbortError') return emptyTile();
         console.error('[Direct Protocol Error]', e);
-        return { data: new Uint8Array(0).buffer };
+        return emptyTile();
       }
     });
 
@@ -2694,7 +2757,7 @@ const vtLayer = new VectorTileLayer({
     map.on('error', (e) => {
       if (currentMode === 'direct') {
         if (e && e.error && [400, 401, 403, 418].includes(e.error.status)) {
-          console.warn(`[Direct 400/WAF报错] 方案一直连天地图官方被拦截 (HTTP ${e.error.status})。根因分析：天地图官方 /vts 服务端只接收 pk (QuadKey 编码) 参数，不识别 {z}/{x}/{y}；且返回非标异或加密 TVT。建议立即切换至方案二！`, e.error);
+          console.warn(`[Direct] 地图层收到 HTTP ${e.error.status}（通常为 Token 无效、域名白名单或官方 WAF 拦截）。协议层已尝试代理兜底；若持续出现请切换至方案二，并检查浏览器到天地图的网络连通性。`, e.error);
         }
       } else {
         if (e && e.error && [500, 502, 503, 504].includes(e.error.status)) {
@@ -3468,7 +3531,7 @@ const vtLayer = new VectorTileLayer({
     function updateEndpointDisplayUrls() {
       const ep = getActiveEndpoint();
       const styleUrl = `${ep}/style.json`;
-      const mvtUrl = `${ep}/mvt/{z}/{x}/{y}`;
+      const mvtUrl = `${ep}/mvt/{z}/{x}/{y}.pbf`;
       const tileJsonUrl = `${ep}/tilejson.json`;
       const arcgisUrl = `${ep}/arcgis/rest/services/tdt/VectorTileServer`;
 

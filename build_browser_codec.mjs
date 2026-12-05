@@ -28,7 +28,10 @@ const banner = `/**
     static from(source, encoding) {
       if (typeof source === 'string') return new BrowserBuffer(new TextEncoder().encode(source));
       if (source instanceof ArrayBuffer) return new BrowserBuffer(source);
-      if (ArrayBuffer.isView(source)) return new BrowserBuffer(source.buffer, source.byteOffset, source.byteLength);
+      // 必须复制，不能返回共享视图：decodeTiandituTile 内部会执行 raw[99] ^= 0xff，
+      // 若这里返回视图，就会把调用方传入的原始瓦片字节改掉——同一份数据二次解码时
+      // 第 99 字节会被翻转两次，解码结果随之错乱。
+      if (ArrayBuffer.isView(source)) return new BrowserBuffer(source);
       return new BrowserBuffer(source);
     }
     static concat(list, totalLength) {
